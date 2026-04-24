@@ -1,0 +1,592 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// Algerian Public Sector HRM — Prisma Schema
+// ─────────────────────────────────────────────────────────────────────────────
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma/client"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─── Enums ───────────────────────────────────────────────────────────────────
+
+enum OrgType {
+  MINISTERE
+  DIRECTION_GENERALE
+  DIRECTION
+  SOUS_DIRECTION
+  SERVICE
+  BUREAU
+}
+
+enum GradeCategory {
+  A // Cadres supérieurs
+  B // Maîtrise
+  C // Exécution
+  D // Agents de service
+}
+
+enum Gender {
+  M
+  F
+}
+
+enum MaritalStatus {
+  CELIBATAIRE
+  MARIE
+  DIVORCE
+  VEUF
+}
+
+enum EmployeeStatus {
+  ACTIF
+  EN_CONGE
+  DETACHE
+  SUSPENDU
+  RETRAITE
+  DECEDE
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  RETARD
+  DEMI_JOURNEE
+  EN_CONGE
+  FERIE
+  MISSION
+}
+
+enum LeaveStatus {
+  EN_ATTENTE
+  APPROUVE
+  REJETE
+  ANNULE
+}
+
+enum PayrollStatus {
+  BROUILLON
+  VALIDE
+  FINALISE
+  PAYE
+}
+
+enum DocumentType {
+  ATTESTATION_TRAVAIL
+  FICHE_DE_PAIE
+  DECISION_CONGE
+  ORDRE_DE_MISSION
+  CERTIFICAT_SCOLARITE
+  CERTIFICAT_CESSATION
+  AUTRE
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  APPROVE
+  REJECT
+  LOGIN
+  LOGOUT
+  EXPORT
+  IMPORT
+  GENERATE
+  VALIDATE
+  FINALIZE
+  PASSWORD_RESET_REQUEST
+  PASSWORD_RESET
+}
+
+enum UserRole {
+  SUPER_ADMIN
+  DRH // Directeur des ressources humaines
+  GESTIONNAIRE // Peut créer et modifier
+  VALIDATEUR // Peut approuver congés et paie
+  LECTEUR // Lecture seule
+}
+
+// ─── Organization ────────────────────────────────────────────────────────────
+// Hierarchical structure: Ministère → Direction → Sous-direction → Service
+
+model Organization {
+  id         String         @id @default(cuid())
+  code       String         @unique // e.g. "MIN-INT", "DG-FP"
+  name       String
+  arabicName String?
+  type       OrgType
+  parentId   String?
+  parent     Organization?  @relation("OrgTree", fields: [parentId], references: [id])
+  children   Organization[] @relation("OrgTree")
+  employees  Employee[]
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+
+  @@index([parentId])
+  @@index([type])
+}
+
+// ─── Grade & Échelon ─────────────────────────────────────────────────────────
+// Algerian civil service grading system. Each Grade has up to 12 échelons,
+// each with an indice de traitement that determines base salary.
+
+model Grade {
+  id        String        @id @default(cuid())
+  code      String        @unique // e.g. "ADM-A1", "ING-A2", "TECH-B"
+  name      String // e.g. "Attaché d'administration"
+  category  GradeCategory
+  corps     String // e.g. "Administration générale", "Corps de l'ingéniorat"
+  echelons  Echelon[]
+  employees Employee[]
+  createdAt DateTime      @default(now())
+
+  @@index([category])
+  @@index([corps])
+}
+
+model Echelon {
+  id        String     @id @default(cuid())
+  number    Int // 1 to 12
+  gradeId   String
+  grade     Grade      @relation(fields: [gradeId], references: [id], onDelete: Cascade)
+  indice    Int // Indice de traitement, e.g. 250, 310, 480 ...
+  employees Employee[]
+  createdAt DateTime   @default(now())
+
+  @@unique([gradeId, number])
+}
+
+// ─── Employee ────────────────────────────────────────────────────────────────
+// Core entity. Contains identity, contact, and current professional position.
+// Historical career changes are stored in CareerEvent.
+
+model Employee {
+  id        String @id @default(cuid())
+  matricule String @unique // Format: AGT-YYYY-NNNN
+
+  // ── Identity
+  lastName      String // Nom de famille
+  firstName     String // Prénom
+  lastNameAr    String? // اللقب
+  firstNameAr   String? // الاسم
+  gender        Gender
+  dateOfBirth   DateTime      @db.Date
+  placeOfBirth  String
+  nationalId    String        @unique // NIN — Numéro d'Identification Nationale
+  nationality   String        @default("DZ")
+  maritalStatus MaritalStatus @default(CELIBATAIRE)
+  childrenCount Int           @default(0)
+
+  // ── Contact
+  personalEmail String?
+  phone         String?
+  address       String?
+  wilaya        String?
+  commune       String?
+
+  // ── Professional position
+  hireDate       DateTime       @db.Date
+  status         EmployeeStatus @default(ACTIF)
+  positionTitle  String? // Poste occupé (free text)
+  gradeId        String
+  grade          Grade          @relation(fields: [gradeId], references: [id])
+  echelonId      String?
+  echelon        Echelon?       @relation(fields: [echelonId], references: [id])
+  organizationId String
+  organization   Organization   @relation(fields: [organizationId], references: [id])
+
+  // ── Leave balance (current year; updated on request approval)
+  annualLeaveBalance Int @default(30)
+
+  // ── Relations
+  attendances        Attendance[]
+  leaveRequests      LeaveRequest[]
+  leaveBalances      LeaveBalance[]
+  payrollSlips       PayrollSlip[]
+  documents          Document[]
+  careerHistory      CareerEvent[]
+  auditLogs          AuditLog[]
+  performanceRatings PerformanceRating[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+  @@index([organizationId])
+  @@index([gradeId])
+  @@index([hireDate])
+}
+
+// ─── Career History ───────────────────────────────────────────────────────────
+// Immutable log of every administrative event affecting the employee's career.
+
+model CareerEvent {
+  id          String   @id @default(cuid())
+  employeeId  String
+  employee    Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date        DateTime @db.Date
+  type        String // "PROMOTION", "TRANSFERT", "AFFECTATION", "DETACHEMENT", "INTEGRATION"
+  fromValue   String? // Grade/org name before the event
+  toValue     String // Grade/org name after the event
+  decisionRef String? // Reference number of the administrative decision
+  notes       String?
+  createdAt   DateTime @default(now())
+
+  @@index([employeeId])
+  @@index([date])
+}
+
+// ─── Attendance ───────────────────────────────────────────────────────────────
+
+model AttendanceImport {
+  id         String       @id @default(cuid())
+  filename   String
+  period     String // "2026-04"
+  totalRows  Int
+  validRows  Int
+  errorRows  Int
+  importedBy String
+  createdAt  DateTime     @default(now())
+  records    Attendance[]
+}
+
+model Attendance {
+  id          String            @id @default(cuid())
+  employeeId  String
+  employee    Employee          @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date        DateTime          @db.Date
+  checkIn     DateTime?
+  checkOut    DateTime?
+  status      AttendanceStatus  @default(PRESENT)
+  hoursWorked Float?
+  lateMinutes Int?
+  note        String?
+  importId    String?
+  import      AttendanceImport? @relation(fields: [importId], references: [id])
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+
+  @@unique([employeeId, date])
+  @@index([date])
+  @@index([status])
+}
+
+// ─── Leave ────────────────────────────────────────────────────────────────────
+
+model LeaveType {
+  id             String         @id @default(cuid())
+  code           String         @unique // "ANNUEL", "MALADIE", "MATERNITE", "EXCEPTIONNEL"
+  name           String // Display name in French
+  maxDaysPerYear Int?
+  isPaid         Boolean        @default(true)
+  requiresDoc    Boolean        @default(false) // Requires a medical certificate etc.
+  color          String? // Hex color for calendar display
+  requests       LeaveRequest[]
+  balances       LeaveBalance[]
+  createdAt      DateTime       @default(now())
+}
+
+// Per-employee, per-type, per-year leave balance tracking.
+model LeaveBalance {
+  id          String    @id @default(cuid())
+  employeeId  String
+  employee    Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  leaveTypeId String
+  leaveType   LeaveType @relation(fields: [leaveTypeId], references: [id])
+  year        Int
+  allocated   Int // Days granted for the year
+  used        Int       @default(0)
+  pending     Int       @default(0) // Days in EN_ATTENTE requests
+  carried     Int       @default(0) // Days carried over from prior year
+  updatedAt   DateTime  @updatedAt
+
+  @@unique([employeeId, leaveTypeId, year])
+  @@index([year])
+}
+
+model LeaveRequest {
+  id              String      @id @default(cuid())
+  employeeId      String
+  employee        Employee    @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  leaveTypeId     String
+  leaveType       LeaveType   @relation(fields: [leaveTypeId], references: [id])
+  startDate       DateTime    @db.Date
+  endDate         DateTime    @db.Date
+  days            Int
+  reason          String?
+  attachmentPath  String?
+  status          LeaveStatus @default(EN_ATTENTE)
+  approvedById    String?
+  approvedByName  String?
+  approvedAt      DateTime?
+  rejectionReason String?
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  @@index([status])
+  @@index([startDate, endDate])
+  @@index([employeeId])
+}
+
+// ─── Payroll ──────────────────────────────────────────────────────────────────
+
+// Configurable pay components (primes, indemnités, retenues).
+model SalaryComponent {
+  id          String            @id @default(cuid())
+  code        String            @unique // "IND_RESIDENCE", "PRIME_RENDEMENT", "RETENUE_CNAS"
+  name        String // Display name
+  type        String // "INDEMNITE" | "PRIME" | "RETENUE"
+  isFixed     Boolean           @default(true) // Fixed amount vs. percentage of base
+  defaultRate Float? // Percentage (0.09 = 9%) or fixed amount in DA
+  isTaxable   Boolean           @default(true)
+  isActive    Boolean           @default(true)
+  lines       PayrollSlipLine[]
+  createdAt   DateTime          @default(now())
+}
+
+// One PayrollRun per month. Lifecycle: BROUILLON → VALIDE → FINALISE → PAYE.
+model PayrollRun {
+  id            String        @id @default(cuid())
+  period        String        @unique // "2026-04"
+  periodLabel   String // "Avril 2026"
+  status        PayrollStatus @default(BROUILLON)
+  totalGross    Float         @default(0)
+  totalNet      Float         @default(0)
+  employeeCount Int           @default(0)
+  validatedById String?
+  validatedBy   String?
+  validatedAt   DateTime?
+  finalizedById String?
+  finalizedBy   String?
+  finalizedAt   DateTime?
+  slips         PayrollSlip[]
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  @@index([status])
+}
+
+// One slip per employee per payroll run.
+model PayrollSlip {
+  id              String            @id @default(cuid())
+  employeeId      String
+  employee        Employee          @relation(fields: [employeeId], references: [id])
+  payrollRunId    String
+  payrollRun      PayrollRun        @relation(fields: [payrollRunId], references: [id], onDelete: Cascade)
+  baseSalary      Float // Traitement de base (from grade indice × valeur du point)
+  indemnities     Float             @default(0)
+  bonuses         Float             @default(0)
+  grossSalary     Float
+  irg             Float             @default(0) // Impôt sur le revenu global
+  cnas            Float             @default(0) // Cotisation CNAS (9% employee share)
+  otherDeductions Float             @default(0)
+  netSalary       Float
+  lines           PayrollSlipLine[]
+  createdAt       DateTime          @default(now())
+
+  @@unique([employeeId, payrollRunId])
+}
+
+// Itemized lines on each payslip (audit trail for every component).
+model PayrollSlipLine {
+  id          String          @id @default(cuid())
+  slipId      String
+  slip        PayrollSlip     @relation(fields: [slipId], references: [id], onDelete: Cascade)
+  componentId String
+  component   SalaryComponent @relation(fields: [componentId], references: [id])
+  amount      Float
+}
+
+// ─── Documents ────────────────────────────────────────────────────────────────
+// Official documents generated by the system. Immutable once created.
+
+model Document {
+  id              String       @id @default(cuid())
+  employeeId      String
+  employee        Employee     @relation(fields: [employeeId], references: [id])
+  type            DocumentType
+  title           String
+  reference       String       @unique // DOC-YYYY-NNNNNN, auto-generated
+  content         Json? // Data snapshot at generation time (for re-printing)
+  filePath        String?
+  generatedByName String
+  generatedById   String?
+  createdAt       DateTime     @default(now())
+
+  @@index([employeeId])
+  @@index([type])
+  @@index([createdAt])
+}
+
+// ─── Audit Log ────────────────────────────────────────────────────────────────
+// Append-only. Never deleted. Captures before/after state for critical changes.
+
+model AuditLog {
+  id         String      @id @default(cuid())
+  actorId    String?
+  actorName  String
+  action     AuditAction
+  resource   String // "Employee", "LeaveRequest", "PayrollRun" …
+  resourceId String?
+  employeeId String?
+  employee   Employee?   @relation(fields: [employeeId], references: [id])
+  before     Json? // State before the change
+  after      Json? // State after the change
+  details    String?
+  ipAddress  String?
+  createdAt  DateTime    @default(now())
+
+  @@index([createdAt])
+  @@index([resource])
+  @@index([actorId])
+  @@index([employeeId])
+}
+
+// ─── Performance ─────────────────────────────────────────────────────────────
+// Monthly performance evaluations per employee.
+
+model PerformanceRating {
+  id          String   @id @default(cuid())
+  employeeId  String
+  employee    Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  period      String // "2026-04"
+  objective   Int // 0-100
+  behavior    Int // 0-100
+  attendance  Int // 0-100
+  finalScore  Int // Weighted: 40% obj, 30% beh, 30% att
+  evaluatorId String?
+  evaluator   String?
+  notes       String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([employeeId, period])
+  @@index([period])
+  @@index([finalScore])
+}
+
+// ─── Announcements ───────────────────────────────────────────────────────────
+
+model Announcement {
+  id        String   @id @default(cuid())
+  title     String
+  body      String
+  audience  String   @default("All staff")
+  priority  String   @default("normal") // "high", "medium", "normal"
+  pinned    Boolean  @default(false)
+  authorId  String?
+  authorName String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([createdAt])
+  @@index([pinned])
+}
+
+// ─── Invoices ────────────────────────────────────────────────────────────────
+// Office payment invoices (utilities, maintenance, suppliers).
+
+enum InvoiceStatus {
+  PENDING
+  APPROVED
+  PAID
+  CANCELLED
+}
+
+model Invoice {
+  id        String        @id @default(cuid())
+  reference String        @unique
+  supplier  String
+  category  String
+  amount    Float
+  issuedOn  DateTime      @db.Date
+  dueDate   DateTime      @db.Date
+  status    InvoiceStatus @default(PENDING)
+  notes     String?
+  paidAt    DateTime?
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+
+  @@index([status])
+  @@index([dueDate])
+}
+
+// ─── Document Templates ──────────────────────────────────────────────────────
+
+model DocumentTemplate {
+  id           String   @id @default(cuid())
+  name         String
+  type         String // Maps to DocumentType enum values
+  version      String   @default("1.0")
+  content      String?  @db.Text
+  isActive     Boolean  @default(true)
+  lastModified DateTime @default(now())
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([type])
+  @@index([isActive])
+}
+
+// ─── System Settings ─────────────────────────────────────────────────────────
+// Key-value store for application configuration.
+
+model SystemSetting {
+  key       String   @id
+  value     String   @db.Text
+  updatedAt DateTime @updatedAt
+}
+
+// ─── Users ────────────────────────────────────────────────────────────────────
+// System accounts. Separate from Employee records (an HR user may not be
+// an employee in this system, and vice-versa).
+
+model User {
+  id             String    @id @default(cuid())
+  email          String    @unique
+  name           String
+  passwordHash   String
+  role           UserRole  @default(LECTEUR)
+  organizationId String?
+  isActive       Boolean   @default(true)
+  lastLoginAt    DateTime?
+  loginAttempts  Int       @default(0)
+  lockedUntil    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([role])
+  @@index([isActive])
+}
+
+// ─── Password Reset Tokens ───────────────────────────────────────────────────
+
+model PasswordResetToken {
+  id        String   @id @default(cuid())
+  email     String
+  token     String   @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([email])
+  @@index([token])
+}
+
+// ─── Notifications ───────────────────────────────────────────────────────────
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  title     String
+  body      String
+  href      String?
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([userId, read])
+  @@index([createdAt])
+}
